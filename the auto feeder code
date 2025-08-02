@@ -1,0 +1,441 @@
+#include <Wire.h>                               //holy grail of code so far
+//#include <LiquidCrystal.h>
+#include <RTClib.h>
+#include <Keypad.h>
+
+#include <LiquidCrystal_I2C.h>
+LiquidCrystal_I2C lcd(0x27, 20, 4);
+
+// LCD (20x4)
+//LiquidCrystal lcd(12, 11, 5, 4, 3, 2);
+
+int currentScreen = 1;  // Start on screen 1 by default
+
+//for the motor to rotate once it reaches start time
+bool hasFedAtStart = false;
+
+//all this just to edit the TIME:
+bool editingTimeScreen1 = false;
+int timeCursorIndex = 0;  // 0-5 for HHMMSS digits
+
+// RTC
+RTC_DS1307 rtc;
+
+DateTime startTime;
+
+//only allow motor to move after edit mode is exited
+bool feedingEnabled = false;
+
+//int startMonth = 1, startDay = 1, startHour = 0, startMinute = 0;//update 7
+bool startTimeSet = false;//update 7
+
+// Keypad setup
+const byte ROWS = 4;
+const byte COLS = 4;
+char keys[ROWS][COLS] = {
+  {'1','2','3','A'},
+  {'4','5','6','B'},
+  {'7','8','9','C'},
+  {'*','0','#','D'}
+};
+byte rowPins[ROWS] = {31, 33, 35, 37};
+byte colPins[COLS] = {39, 41, 43, 45};
+Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, ROWS, COLS);
+
+// Pins
+const int button1 = 7;   // Toggle LCD
+const int button2 = 8;   // Manual rotate
+const int button3 = 22;  // Edit mode
+const int switchPin = 9;
+const int dirPin = 10;
+const int stepPin = 6;
+
+// Stepper
+const int stepsPerIncrement = 50;
+const int stepDelay = 500;
+unsigned long lastMoveTime = 0;
+unsigned long intervalMillis = 6000;
+DateTime lastFedTime;
+
+// LCD state
+bool lcdEnabled = true;
+
+unsigned long startupDelay = 1000; //update 3: milliseconds to ignore button 3
+unsigned long bootTime = 0;
+
+// Edit state
+bool inEditMode = false;
+unsigned long button3PressTime = 0;
+int editDigitIndex = 0;  // 0 to 7 for each digit
+unsigned long lastFlickerTime = 0;
+bool flickerOn = true;
+
+// Editable values
+int intervalDays = 0, intervalHours = 0;
+int editMonth = 1, editDay = 1;
+int editHour = 0, editMinute = 0;
+int sMonth = 0, sDay = 0; //update 9 gpt told me to remove this
+int sHour = 0, sMinute = 0; //update 9 gpt told me to remove this
+
+// For keypad digit entry
+int digits[20] = {0}; // 0-1:Days, 2-3:Hours, 4-5:Month, 6-7:Day, 8-9:start month, 10-11:start Hour, 12-13:Minute 14-15startsecond
+
+bool lastScreenState = false; //update 2: for deteting screen changes
+bool lcdScreenToggle = false; //updates
+int lastButton1State = HIGH; //updates
+
+void setup() {
+  //lcd.begin(20, 4);
+
+  lcd.init();
+  lcd.backlight();
+  pinMode(button1, INPUT_PULLUP);
+  pinMode(button2, INPUT_PULLUP);
+  pinMode(button3, INPUT_PULLUP);
+  pinMode(switchPin, INPUT_PULLUP);
+  pinMode(stepPin, OUTPUT);
+  pinMode(dirPin, OUTPUT);
+
+  Wire.begin();
+  rtc.begin();
+  if (!rtc.isrunning()) rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+
+  DateTime now = rtc.now();
+  lastFedTime = now;
+  intervalDays = 0;
+  intervalHours = 0;
+  editMonth = now.month();
+  editDay = now.day();
+  editHour = now.hour();
+  editMinute = now.minute();
+
+  updateDigitsFromValues();
+
+  bootTime = millis(); //update 3
+}
+
+void loop() {
+  DateTime now = rtc.now();
+  unsigned long currentTime = millis();
+  bool manualMode = digitalRead(switchPin) == LOW;
+
+  // Time display refresh once per second
+static unsigned long lastTimeUpdate = 0;
+unsigned long currentMillis = millis();
+
+if (!inEditMode && currentScreen == 1) {
+  //DateTime nowTime = rtc.now();
+  editMonth = now.month();
+  editDay = now.day();
+  updateDigitsFromValues();
+}
+
+
+if (currentScreen == 1 && !inEditMode) {  // Optional: avoid updating during edit mode
+  if (currentMillis - lastTimeUpdate >= 1000) {
+    lastTimeUpdate = currentMillis;
+
+    DateTime now = rtc.now();  // Get current RTC time
+
+    char timeBuffer[17];
+    sprintf(timeBuffer, "TIME:%02d:%02d", now.hour(), now.minute());  // Format: TIME:HH:MM
+
+    lcd.setCursor(0, 3);  // Line 4 (0-based index)
+    lcd.print(timeBuffer);
+  }
+  }
+
+if (!manualMode && feedingEnabled && startTimeSet) {
+  if (now >= startTime) {
+    unsigned long elapsedSinceStart = now.unixtime() - startTime.unixtime();
+    unsigned long elapsedSinceLastFeed = now.unixtime() - lastFedTime.unixtime();
+
+    // Case 1: First feed exactly at startTime
+    if (lastFedTime.unixtime() < startTime.unixtime() && now.unixtime() >= startTime.unixtime()) {
+      rotateStepper(stepsPerIncrement);
+      lastFedTime = now;
+      lastMoveTime = millis();
+    }
+    // Case 2: Feed at every interval after startTime
+    else if (elapsedSinceLastFeed >= (intervalMillis / 1000UL)) {
+      rotateStepper(stepsPerIncrement);
+      lastFedTime = now;
+      lastMoveTime = millis();
+    }
+  }
+}
+
+
+//if (!manualMode && feedingEnabled && startTimeSet) {
+ // unsigned long elapsedSinceStart = now.unixtime() - startTime.unixtime();
+  //unsigned long elapsedSinceLastFeed = now.unixtime() - lastFedTime.unixtime();
+
+  // Only feed if interval has passed since startTime
+ // if (now >= startTime && elapsedSinceStart >= (intervalMillis / 1000UL) &&
+   //   elapsedSinceLastFeed >= (intervalMillis / 1000UL)) {
+  //  rotateStepper(stepsPerIncrement);
+  //  lastFedTime = now;
+   // lastMoveTime = millis();
+ // }
+//}
+
+
+  // Auto movement
+ // if (!manualMode && (currentTime - lastMoveTime >= intervalMillis)) { commented out to accomodate update 9
+ //if (!manualMode && feedingEnabled && startTimeSet && now >= startTime && (currentTime - lastMoveTime >= intervalMillis)) {
+   // rotateStepper(stepsPerIncrement);
+    //lastMoveTime = currentTime;
+    //lastFedTime = now;
+
+  //if (!manualMode && feedingEnabled && startTimeSet && now >= startTime) {
+    //if (!manualMode && feedingEnabled && startTimeSet && now >= startTime && now.unixtime() >= lastFedTime.unixtime() + intervalMillis / 1000UL) {
+   // if (!hasFedAtStart) {
+    // First feed at exact start time
+  //  rotateStepper(stepsPerIncrement);
+   // lastFedTime = startTime;
+   // lastMoveTime = millis(); // Start interval timer from start time
+   // hasFedAtStart = true;
+ // } else if (millis() - lastMoveTime >= intervalMillis) {
+    // Regular interval feeding after start
+  //  rotateStepper(stepsPerIncrement);
+   // lastFedTime = now;
+   // lastMoveTime = millis();
+//  }
+//}
+
+
+  // Check if it's time for the first feed at startTime
+
+
+  
+
+  handleButton1(currentTime);
+  handleButton2();
+  handleButton3(currentTime);
+  handleKeypad();
+
+  if (inEditMode && currentTime - lastFlickerTime > 500) {
+    flickerOn = !flickerOn;
+    lastFlickerTime = currentTime;
+  }
+
+  if (lcdEnabled) updateLCD(now);
+  delay(100);
+}
+
+void handleButton1(unsigned long currentTime) {
+  //static int lastState = HIGH; removed for update
+  int state = digitalRead(button1);
+  if (state == LOW && lastButton1State == HIGH) { //"Button1" was sliced inbetween for update
+    delay(50);
+    if (digitalRead(button1) == LOW) {
+      lcdScreenToggle = !lcdScreenToggle;
+      currentScreen = (currentScreen == 1) ? 2 : 1;
+      lcd.clear(); //cleaer screen on switch
+      //lcdEnabled = !lcdEnabled; removed for update
+      //if (!lcdEnabled) lcd.clear(); removed for update
+    }
+  }
+  lastButton1State = state; //spliced the Button1 state
+}
+
+void handleButton2() {
+  static int lastState = HIGH;
+  int state = digitalRead(button2);
+  if (state == LOW && lastState == HIGH && digitalRead(switchPin) == LOW) {
+    rotateStepper(stepsPerIncrement);
+    delay(250);
+  }
+  lastState = state;
+}
+
+void handleButton3(unsigned long now) {
+  static bool held = false;
+  int state = digitalRead(button3);
+
+  //prevent false triggering
+  if (now - bootTime < startupDelay) return;//update 3
+
+  if (state == LOW) {
+    if (button3PressTime == 0) button3PressTime = now;
+    if (!held && (now - button3PressTime > 3000)) {
+      inEditMode = false;
+      held = true;
+      feedingEnabled = true;
+
+      DateTime current = rtc.now();
+      rtc.adjust(DateTime(current.year(), editMonth, editDay, editHour, editMinute, current.second()));
+      //lastFedTime = rtc.now()
+
+      int sMonth = digits[12] * 10 + digits[13];
+      int sDay = digits[14] * 10 + digits[15];
+      int sHour = digits[16] * 10 + digits[17];
+      int sMinute = digits[18] * 10 + digits[19];
+      startTime = DateTime(current.year(), sMonth, sDay, sHour, sMinute, 0);
+      hasFedAtStart = false;
+      startTimeSet = true;
+      lastFedTime = startTime;
+
+
+      intervalMillis = (intervalDays * 86400UL + intervalHours * 3600UL) * 1000UL;
+
+    }
+  } else {
+    if (!held && (now - button3PressTime > 50) && (now - button3PressTime < 1000)) {
+      if (!inEditMode) {
+        inEditMode = true;
+        editDigitIndex = 0;
+        DateTime nowTime = rtc.now();
+        editMonth = nowTime.month();
+        editDay = nowTime.day();
+        editHour = nowTime.hour();
+        editMinute = nowTime.minute();
+        updateDigitsFromValues();
+      } else {
+        //editDigitIndex = (editDigitIndex + 1) % 8; supposedly only allows me to edit digits 0-8
+        editDigitIndex = (editDigitIndex +1) % 20;
+      }
+    }
+    button3PressTime = 0;
+    held = false;
+  }
+}
+
+void handleKeypad() {
+  if (!inEditMode) return;
+
+  char key = keypad.getKey();
+  if (key >= '0' && key <= '9') {
+    digits[editDigitIndex] = key - '0';
+
+    // Update values
+    intervalDays = digits[0] * 10 + digits[1];
+    intervalHours = digits[2] * 10 + digits[3];
+    editMonth = digits[4] * 10 + digits[5];
+    editDay = digits[6] * 10 + digits[7];//I noticed the code for editDay and editMonth are not the start function
+    editHour = digits[8] * 10 + digits[9];
+    editMinute = digits[10] *10 + digits[11];
+
+
+    int sMonth = digits[12] * 10 + digits[13];//update 9 was previsouly startMonth and etc for day hour and minutes
+    int sDay = digits[14] * 10 + digits[15];
+    int sHour = digits[16] * 10 + digits[17];
+    int sMinute = digits[18] * 10 + digits[19];
+
+    //DateTime now = rtc.now(); //update 7 to commented accomodate next function
+    //startTime = DateTime(now.year(), sMonth, sDay, sHour, sMinute, 0); // start time = user set
+    //hasFedAtStart = false; // allow first-time feeding again if start time is changed
+    //startTimeSet = true;
+    
+    intervalMillis = (intervalDays * 86400UL + intervalHours * 3600UL) * 1000UL;
+
+    
+  }
+}
+
+void updateDigitsFromValues() {
+  digits[0] = intervalDays / 10;
+  digits[1] = intervalDays % 10;
+  digits[2] = intervalHours / 10;
+  digits[3] = intervalHours % 10;
+
+  digits[4] = editMonth / 10;
+  digits[5] = editMonth % 10;
+  digits[6] = editDay / 10;
+  digits[7] = editDay % 10;
+  digits[8] = editHour / 10;
+  digits[9] = editHour % 10;
+  digits[10] = editMinute / 10;
+  digits[11] = editMinute % 10;
+
+  digits[12] = startTime.month() / 10;
+  digits[13] = startTime.month() % 10;
+  digits[14] = startTime.day() / 10;
+  digits[15] = startTime.day() % 10;
+  digits[16] = startTime.hour() / 10;
+  digits[17] = startTime.hour() % 10;
+  digits[18] = startTime.minute() / 10;
+  digits[19] = startTime.minute() % 10;
+}
+
+void updateLCD(DateTime now) {
+  if (lcdScreenToggle != lastScreenState) { 
+    lcd.clear(); 
+    lastScreenState = lcdScreenToggle; 
+  }
+  if (!lcdScreenToggle) { 
+
+  lcd.setCursor(0, 0);
+  lcd.print("FED AT:M:");
+  lcd.print(lastFedTime.month() < 10 ? "0" : "");
+  lcd.print(lastFedTime.month());
+  lcd.print("/D:");
+  lcd.print(lastFedTime.day() < 10 ? "0" : "");
+  lcd.print(lastFedTime.day());
+
+  lcd.setCursor(0, 1);
+  lcd.print("INTERVAL:D:");
+  printDigit(0); printDigit(1);
+  lcd.print("/H:");
+  printDigit(2); printDigit(3);
+
+  lcd.setCursor(0, 2);
+  lcd.print("DATE:M:");
+  printDigit(4); printDigit(5);
+  lcd.print("/D:");
+  printDigit(6); printDigit(7);
+
+  lcd.setCursor(0, 3);
+  if (!inEditMode) {
+  char timeBuffer[17];
+  sprintf(timeBuffer, "TIME:%02d:%02d", now.hour(), now.minute());
+  lcd.print(timeBuffer);
+  
+  } else {
+  lcd.print("TIME:");
+  printDigit(8); printDigit(9);
+  lcd.print(":");
+  printDigit(10); printDigit(11);
+}
+  } else {  
+  lcd.setCursor(0, 0);
+  lcd.print("INTERVAL START TIME");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Start Date: ");
+  printDigit(12); printDigit(13);
+  lcd.print("/");
+  printDigit(14); printDigit(15);
+
+
+  lcd.setCursor(0, 2);
+  lcd.print("Start Time: ");
+  printDigit(16); printDigit(17);
+  lcd.print(":");
+  printDigit(18); printDigit(19);
+ 
+
+  
+  lcd.setCursor(0, 3);//update
+  lcd.print(digitalRead(switchPin) == LOW ? "TOGGLE ON " : "TOGGLE OFF");
+  }
+}
+
+void printDigit(int idx) {
+  if (inEditMode && idx == editDigitIndex && !flickerOn) {
+    lcd.print(" ");
+  } else {
+    lcd.print(digits[idx]);
+  }
+}
+
+void rotateStepper(int steps) {
+
+  digitalWrite(dirPin, HIGH);
+  for (int i = 0; i < steps; i++) {
+    digitalWrite(stepPin, HIGH);
+    delayMicroseconds(stepDelay);
+    digitalWrite(stepPin, LOW);
+    delayMicroseconds(stepDelay);
+  }
+}
